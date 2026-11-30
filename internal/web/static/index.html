@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>podsim — 容器组生命周期模拟</title>
+<style>
+  :root {
+    --bg: #0f141b; --panel: #171e28; --panel2: #1e2733; --line: #2a3645;
+    --text: #d7e0ea; --dim: #8497ab; --accent: #5ab0ff; --ok: #4cc38a;
+    --warn: #e6b450; --err: #ef6f6f; --purple: #b18cff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 13px/1.5 -apple-system, "PingFang SC", "Segoe UI", Menlo, monospace; }
+  header { padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line);
+    display: flex; flex-wrap: wrap; gap: 14px; align-items: center; position: sticky; top: 0; z-index: 5; }
+  header h1 { font-size: 15px; margin: 0; margin-right: 10px; }
+  .stat { color: var(--dim); }
+  .stat b { color: var(--text); }
+  button { background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 12px; cursor: pointer; font-family: inherit; }
+  button:hover { border-color: var(--accent); }
+  input { background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 8px; width: 80px; font-family: inherit; }
+  .phase-Pending { color: var(--warn); } .phase-Running { color: var(--accent); }
+  .phase-Succeeded { color: var(--ok); } .phase-Failed { color: var(--err); }
+  .phase-Interrupted { color: var(--purple); }
+  main { padding: 16px 20px; }
+  .shutdown-banner { background: var(--panel2); border: 1px solid var(--purple);
+    border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; }
+  .shutdown-banner table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+  .shutdown-banner td, .shutdown-banner th { padding: 3px 8px; text-align: left; color: var(--dim); }
+  .shutdown-banner th { color: var(--text); font-weight: 600; }
+  .pod { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    margin-bottom: 12px; overflow: hidden; }
+  .pod-head { display: flex; gap: 16px; align-items: center; padding: 10px 16px; cursor: pointer;
+    flex-wrap: wrap; }
+  .pod-head:hover { background: var(--panel2); }
+  .pod-name { font-weight: 700; min-width: 90px; }
+  .badge { border: 1px solid var(--line); border-radius: 20px; padding: 1px 10px; font-size: 12px; }
+  .waiting { color: var(--warn); flex: 1; min-width: 240px; }
+  .waiting::before { content: "⏳ "; }
+  .ok-note { color: var(--ok); }
+  .pod-body { display: none; border-top: 1px solid var(--line); padding: 14px 16px; }
+  .pod.open .pod-body { display: block; }
+  h3 { font-size: 13px; color: var(--dim); text-transform: uppercase; letter-spacing: .06em;
+    margin: 14px 0 8px; }
+  h3:first-child { margin-top: 0; }
+  table.grid { width: 100%; border-collapse: collapse; }
+  table.grid th, table.grid td { border-bottom: 1px solid var(--line); padding: 5px 8px;
+    text-align: left; vertical-align: top; }
+  table.grid th { color: var(--dim); font-weight: 600; }
+  .kind-init { color: var(--purple); } .kind-sidecar { color: var(--warn); } .kind-main { color: var(--accent); }
+  .state-Terminated { color: var(--dim); } .state-Ready { color: var(--ok); }
+  .state-Running, .state-Starting { color: var(--accent); } .state-Waiting { color: var(--warn); }
+  .timeline { position: relative; padding: 4px 0; }
+  .tl-row { display: grid; grid-template-columns: 150px 1fr; gap: 10px; align-items: center;
+    margin-bottom: 4px; }
+  .tl-label { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tl-track { position: relative; height: 22px; background: var(--panel2); border-radius: 5px; }
+  .tl-seg { position: absolute; top: 3px; height: 16px; border-radius: 4px; min-width: 2px; }
+  .seg-starting { background: #6b7f95; } .seg-running { background: var(--accent); opacity: .75; }
+  .seg-ready { background: var(--ok); } .seg-terminated { background: #3a4756; }
+  .seg-crash { background: var(--err); }
+  .events { max-height: 280px; overflow: auto; }
+  .ev { display: grid; grid-template-columns: 95px 150px 130px 1fr; gap: 8px; padding: 3px 0;
+    border-bottom: 1px dotted var(--line); }
+  .ev .t { color: var(--dim); }
+  .ev-type { color: var(--purple); }
+  .verdict-box { background: var(--panel2); border-radius: 8px; padding: 10px 12px; margin-top: 8px; }
+  .verdict-box code { color: var(--accent); }
+  .pill { display: inline-block; padding: 0 7px; border-radius: 10px; font-size: 11px; }
+  .pill.kill { background: rgba(239,111,111,.18); color: var(--err); }
+  .filters { display: flex; gap: 8px; margin-left: auto; align-items: center; }
+  .filters select { background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px; font-family: inherit; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🫛 podsim 容器组生命周期</h1>
+  <span class="stat">虚拟时钟 <b id="now">–</b></span>
+  <span class="stat">待处理定时器 <b id="pending">–</b></span>
+  <span class="stat" id="phaseCounts"></span>
+  <button id="btn-pause">暂停</button>
+  <button id="btn-step">步进 ×50</button>
+  <label class="stat">速度(虚拟秒/真实秒)
+    <input id="speed" type="number" min="1" max="3600" value="120">
+  </label>
+  <button id="btn-apply-speed">应用</button>
+  <button id="btn-shutdown">触发节点关机</button>
+  <label class="stat">关机预算(秒) <input id="sd-budget" type="number" value="120"></label>
+  <div class="filters">
+    <select id="phase-filter">
+      <option value="">全部状态</option>
+      <option>Pending</option><option>Running</option><option>Succeeded</option>
+      <option>Failed</option><option>Interrupted</option>
+    </select>
+  </div>
+</header>
+<main>
+  <div id="shutdowns"></div>
+  <div id="pods"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let snap = null, timeBase = null, timeSpan = 1;
+
+async function post(url, body) {
+  await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)});
+  refresh();
+}
+$('btn-pause').onclick = async () => {
+  const running = $('btn-pause').textContent === '暂停';
+  await post('/api/control', {action: running ? 'pause' : 'resume'});
+};
+$('btn-step').onclick = () => post('/api/control', {action: 'step'});
+$('btn-apply-speed').onclick = () =>
+  post('/api/control', {action: 'setSpeed', speed: parseFloat($('speed').value)});
+$('btn-shutdown').onclick = () =>
+  post('/api/shutdown', {budgetSeconds: parseInt($('sd-budget').value)});
+$('phase-filter').onchange = render;
+
+function ms(t) { return t ? new Date('2026-01-01T' + t + 'Z').getTime() : null; }
+
+function render() {
+  if (!snap) return;
+  const n = snap.node;
+  $('now').textContent = n.now;
+  $('pending').textContent = n.pendingTimers;
+  $('btn-pause').textContent = n.running ? '暂停' : '继续';
+  $('phaseCounts').innerHTML = Object.entries(n.phaseCounts)
+    .map(([k, v]) => `<span class="phase-${k}">${k} <b>${v}</b></span>`).join(' · ');
+  renderShutdowns(n.shutdowns);
+
+  // Compute timeline span from all events.
+  let minT = null, maxT = null;
+  for (const p of snap.pods) for (const e of p.events) {
+    const t = ms(e.time);
+    if (minT === null || t < minT) minT = t;
+    if (maxT === null || t > maxT) maxT = t;
+  }
+  timeBase = minT ?? ms(n.now); timeSpan = Math.max(1, (maxT ?? ms(n.now)) - timeBase);
+
+  const filter = $('phase-filter').value;
+  const pods = filter ? snap.pods.filter(p => p.phase === filter) : snap.pods;
+  $('pods').innerHTML = pods.map(renderPod).join('');
+  document.querySelectorAll('.pod-head').forEach(h =>
+    h.onclick = () => h.parentElement.classList.toggle('open'));
+}
+
+function renderShutdowns(sds) {
+  if (!sds.length) { $('shutdowns').innerHTML = ''; return; }
+  $('shutdowns').innerHTML = sds.map(sd => `
+    <div class="shutdown-banner">
+      <b>⬇️ 节点关机 #${sd.index}</b>
+      <span class="stat">开始 ${sd.startedAt} → 截止 ${sd.deadline}（预算 ${sd.budget}）
+      ${sd.endedAt ? '· 结束于 ' + sd.endedAt : ' · <span class="phase-Running">进行中</span>'}</span>
+      <table><tr><th>顺序</th><th>容器组</th><th>优先级</th><th>预留时间</th>
+        <th>计划启动</th><th>实际启动</th><th>截止</th><th>强杀</th></tr>
+        ${sd.slots.map(s => `<tr><td>${s.position}/${s.of}</td><td>${s.podName}</td>
+          <td>${s.priority}</td><td>${s.budget}</td><td>${s.plannedAt}</td>
+          <td>${s.actualStart || '—'}</td><td>${s.deadline}</td>
+          <td>${s.forceKilled ? '<span class="pill kill">SIGKILL</span>' : ''}</td></tr>`).join('')}
+      </table>
+    </div>`).join('');
+}
+
+function renderPod(p) {
+  const waiting = p.waitingReason
+    ? `<span class="waiting">${p.waitingReason}</span>`
+    : `<span class="ok-note">${p.phase === 'Running' ? '无阻塞，正常推进' : ''}</span>`;
+  return `<div class="pod" data-phase="${p.phase}">
+    <div class="pod-head">
+      <span class="pod-name">${p.name}</span>
+      <span class="badge phase-${p.phase}">${p.phase}</span>
+      <span class="stat">阶段 <b>${p.stage}</b></span>
+      <span class="stat">优先级 <b>${p.priority}</b></span>
+      <span class="stat">重启策略 <b>${p.restartPolicy}</b></span>
+      <span class="stat">backoff <b>${p.backoffUsed}/${p.backoffLimit}</b></span>
+      <span class="stat">停止上限 <b>${p.stopGrace}</b>${p.stopDuration ? ' · 实际 ' + p.stopDuration : ''}</span>
+      ${waiting}
+      <span class="stat">▸ 展开</span>
+    </div>
+    <div class="pod-body">
+      ${p.failureMessage ? `<div class="verdict-box">失败原因：${p.failureMessage}</div>` : ''}
+      ${p.shutdownSlot ? `<div class="verdict-box">${p.shutdownSlot}</div>` : ''}
+      <h3>容器时间线（灰=启动中 蓝=运行 绿=就绪 红=崩溃段 深灰=已终止）</h3>
+      <div class="timeline">${p.containers.map(c => timelineRow(p, c)).join('')}</div>
+      <h3>容器状态与重启审计（重启了几次、为什么）</h3>
+      <table class="grid"><tr><th>容器</th><th>状态</th><th>尝试</th><th>重启</th>
+        <th>末次退出码/原因</th><th>各次尝试</th></tr>
+        ${p.containers.map(c => `<tr>
+          <td class="kind-${c.kind}">${c.kind}/${c.name}</td>
+          <td class="state-${c.state}">${c.state}</td><td>${c.attemptNo}</td><td>${c.restarts}</td>
+          <td>${c.attempts.length ? c.attempts[c.attempts.length-1].exitCode + ' / ' +
+              c.attempts[c.attempts.length-1].reason : '—'}</td>
+          <td>${c.attempts.map(a => `#${a.no} ${a.reason}(exit=${a.exitCode})`).join('；')}</td>
+        </tr>`).join('')}
+      </table>
+      <h3>组状态是怎么判出来的</h3>
+      <table class="grid"><tr><th>来源</th><th>当前状态</th><th>计数与末次结果</th></tr>
+        ${p.contributions.map(c => `<tr><td>${c.source}</td><td>${c.state}</td><td>${c.counts}</td></tr>`).join('')}
+      </table>
+      <div class="verdict-box">
+        判定规则：一次性任务仅由 <code>main</code> 容器末次退出码决定（全部 0 → Succeeded，否则 Failed）；
+        <code>sidecar</code> 退出码不参与判定；节点关机/外部停止 → Interrupted。
+        当前结论：<code class="phase-${p.phase}">${p.phase}</code>
+      </div>
+      <h3>事件流（启停顺序证据）</h3>
+      <div class="events">${p.events.map(e => `<div class="ev">
+        <span class="t">${e.time}</span><span class="ev-type">${e.type}</span>
+        <span>${e.container || ''}</span><span>${e.message}</span></div>`).join('')}</div>
+    </div>
+  </div>`;
+}
+
+function timelineRow(p, c) {
+  const segs = [];
+  for (const a of c.attempts) {
+    const s = ms(a.startedAt), r = ms(a.readyAt), e = ms(a.endedAt);
+    // StartedAt is zero when killed while still starting: approximate with the
+    // previous event time by leaving a starting-colored gap from attempt begin.
+    if (s && e) {
+      const crash = a.exitCode !== 0 && a.reason !== 'Terminated' && a.reason !== 'SIGKILL';
+      if (r) {
+        segs.push(seg(s, r, 'starting')); segs.push(seg(r, e, crash ? 'crash' : 'ready'));
+      } else {
+        segs.push(seg(s, e, crash ? 'crash' : (c.kind === 'sidecar' ? 'running' : 'running')));
+      }
+    }
+  }
+  return `<div class="tl-row"><span class="tl-label kind-${c.kind}">${c.kind}/${c.name}</span>
+    <div class="tl-track">${segs.join('')}</div></div>`;
+}
+function seg(s, e, cls) {
+  const left = ((s - timeBase) / timeSpan * 100).toFixed(2);
+  const w = Math.max(0.3, ((e - s) / timeSpan * 100)).toFixed(2);
+  return `<div class="tl-seg seg-${cls}" style="left:${left}%;width:${w}%"
+    title="${new Date(s).toISOString().slice(11,23)} → ${new Date(e).toISOString().slice(11,23)}"></div>`;
+}
+
+async function refresh() {
+  snap = await (await fetch('/api/snapshot')).json();
+  render();
+}
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
